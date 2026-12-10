@@ -1,0 +1,30 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# macOS archive artifacts
+__MACOSX/
+.DS_Store
+
+# Raw image datasets & archives (too large for Git)
+data/
+train_images/
+test_images/
+*.zip
+
+# Model checkpoints (>100 MB GitHub limit)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
