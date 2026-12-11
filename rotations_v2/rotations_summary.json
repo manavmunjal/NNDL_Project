@@ -1,0 +1,100 @@
+{
+  "per_rotation": {
+    "bird": {
+      "final": {
+        "super_ce": 0.06261590868234634,
+        "sub_ce": 0.17572708427906036,
+        "super_acc_overall": 98.10353664787289,
+        "super_acc_seen": 99.7780244173141,
+        "super_acc_unseen": 96.66666666666667,
+        "sub_acc_overall": 92.46540235776524,
+        "sub_acc_seen": 79.82954545454545,
+        "sub_acc_unseen": 95.24702939337085
+      },
+      "per_kind": {
+        "v2": {
+          "super_ce": 0.06261590868234634,
+          "sub_ce": 0.17572708427906036,
+          "super_acc_overall": 98.10353664787289,
+          "super_acc_seen": 99.7780244173141,
+          "super_acc_unseen": 96.66666666666667,
+          "sub_acc_overall": 92.46540235776524,
+          "sub_acc_seen": 79.82954545454545,
+          "sub_acc_unseen": 95.24702939337085
+        }
+      }
+    },
+    "dog": {
+      "final": {
+        "super_ce": 0.031179610639810562,
+        "sub_ce": 0.11483342945575714,
+        "super_acc_overall": 98.88268156424581,
+        "super_acc_seen": 99.88597491448118,
+        "super_acc_unseen": 98.07692307692308,
+        "sub_acc_overall": 95.733875063484,
+        "sub_acc_seen": 85.23076923076923,
+        "sub_acc_unseen": 97.81021897810218
+      },
+      "per_kind": {
+        "v2": {
+          "super_ce": 0.031179610639810562,
+          "sub_ce": 0.11483342945575714,
+          "super_acc_overall": 98.88268156424581,
+          "super_acc_seen": 99.88597491448118,
+          "super_acc_unseen": 98.07692307692308,
+          "sub_acc_overall": 95.733875063484,
+          "sub_acc_seen": 85.23076923076923,
+          "sub_acc_unseen": 97.81021897810218
+        }
+      }
+    },
+    "reptile": {
+      "final": {
+        "super_ce": 0.10017181932926178,
+        "sub_ce": 0.15409420430660248,
+        "super_acc_overall": 95.65425023877746,
+        "super_acc_seen": 97.14625445897741,
+        "super_acc_unseen": 94.65283320031924,
+        "sub_acc_overall": 94.4603629417383,
+        "sub_acc_seen": 75.42662116040955,
+        "sub_acc_unseen": 97.55691282620766
+      },
+      "per_kind": {
+        "v2": {
+          "super_ce": 0.10017181932926178,
+          "sub_ce": 0.15409420430660248,
+          "super_acc_overall": 95.65425023877746,
+          "super_acc_seen": 97.14625445897741,
+          "super_acc_unseen": 94.65283320031924,
+          "sub_acc_overall": 94.4603629417383,
+          "sub_acc_seen": 75.42662116040955,
+          "sub_acc_unseen": 97.55691282620766
+        }
+      }
+    }
+  },
+  "mean": {
+    "final": {
+      "super_ce": 0.0646557795504729,
+      "sub_ce": 0.14821823934713999,
+      "super_acc_overall": 97.54682281696539,
+      "super_acc_seen": 98.93675126359089,
+      "super_acc_unseen": 96.46547431463632,
+      "sub_acc_overall": 94.21988012099585,
+      "sub_acc_seen": 80.16231194857474,
+      "sub_acc_unseen": 96.87138706589356
+    },
+    "per_kind": {
+      "v2": {
+        "super_ce": 0.0646557795504729,
+        "sub_ce": 0.14821823934713999,
+        "super_acc_overall": 97.54682281696539,
+        "super_acc_seen": 98.93675126359089,
+        "super_acc_unseen": 96.46547431463632,
+        "sub_acc_overall": 94.21988012099585,
+        "sub_acc_seen": 80.16231194857474,
+        "sub_acc_unseen": 96.87138706589356
+      }
+    }
+  }
+}

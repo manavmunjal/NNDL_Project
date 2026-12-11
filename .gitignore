@@ -18,11 +18,12 @@ train_images/
 test_images/
 *.zip
 
-# Model checkpoints (>100 MB GitHub limit)
+# Model checkpoints & large probability dumps (>20-100 MB)
 *.pt
 *.pth
 *.ckpt
 *.safetensors
+submission_probabilities.csv
 
 # IDE / OS
 .vscode/

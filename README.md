@@ -1,101 +1,74 @@
-# Hierarchical Open-Set Image Classification (COMS 4776 / NNDL Project)
+# Hierarchical Transfer Learning with Open-Set Calibration (COMS 4776 / NNDL)
 
-An end-to-end PyTorch framework for **hierarchical open-set animal image classification** across coarse superclasses (`bird`, `dog`, `reptile`, `novel`) and fine-grained subclasses (`87` seen species/breeds + `novel`). Designed to outperform the official `CLIP/B-32` course baseline on both seen-class accuracy and unseen/novel-class detection under strict open-set calibration.
-
----
-
-## Key Highlights & Results
-
-Evaluated on a leakage-free open-set validation split ($\mathcal{D}_{\text{val}}$, `1,119` base images + synthetic OOD superclass views), both backbones substantially outperform the official `CLIP/B-32` baseline:
-
-| Metric | Official `CLIP/B-32` Baseline | ConvNeXt-Tiny (`convnext_tiny.fb_in22k`) | CLIP ViT-B/16 (`vit_base_patch16_clip_224.openai`) |
-| :--- | :---: | :---: | :---: |
-| **Super-class Cross-Entropy** ($\downarrow$) | `1.36` | `0.20` (`0.1981`) | **`0.17` (`0.1663`)** |
-| **Sub-class Cross-Entropy** ($\downarrow$) | `4.44` | `0.30` (`0.3000`) | **`0.27` (`0.2734`)** |
-| **Super-class Acc Overall** ($\uparrow$) | `80.42%` | `93.12%` | **`93.21%`** |
-| **Super-class Acc Seen** ($\uparrow$) | **`99.14%`** | `93.42%` | `94.94%` |
-| **Super-class Acc Unseen** ($\uparrow$) | `32.91%` | **`90.84%`** | `80.15%` |
-| **Sub-class Acc Overall** ($\uparrow$) | `13.10%` | `87.85%` | **`90.53%`** |
-| **Sub-class Acc Seen** ($\uparrow$) | `60.75%` | **`86.18%`** | `79.05%` |
-| **Sub-class Acc Unseen** ($\uparrow$) | `0.24%` | `89.02%` | **`98.63%`** |
-
-- **Sub-class Cross-Entropy** drops from `4.44` to **`0.27`** (a **16.4× reduction**).
-- **Sub-class Unseen Accuracy** increases from `0.24%` to **`98.63%`** (+98.39 percentage points).
-- **Sub-class Overall Accuracy** improves from `13.10%` to **`90.53%`** (+77.43 percentage points).
+An end-to-end PyTorch framework for **hierarchical open-set fine-grained image classification** across coarse superclasses (`0: bird`, `1: dog`, `2: reptile`, `3: novel`) and fine-grained subclasses (`0..86` seen species/breeds + `87: novel`), implementing and evaluating **Model V1** (Shared Backbone + Hierarchical Residual Adapters), **Model V2** (Decoupled Dual-Encoder), **V1 + V2 Ensemble**, **Stage 2 Energy + ViM Virtual Novelty Calibration**, **Normalized Hierarchical Novelty Coupling**, **Synchronized Mixup/CutMix**, and **Leave-One-Superclass-Out Rotations**.
 
 ---
 
-## Architecture & Methodology
+## 1. Main Benchmark Results (`224×224`, 20 Epochs, Locked $\mathcal{D}_{\text{val}} = 1,559$)
 
-The pipeline in [`train_and_benchmark.py`](train_and_benchmark.py) operates in three leakage-free stages:
+| Model / Variant | Super CE ($\downarrow$) | Sub CE ($\downarrow$) | Super Acc (All / Seen / Unseen) | Sub Acc (All / Seen / Unseen) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Official `CLIP/B-32` Baseline** | `1.36` | `4.44` | `80.42% / 99.14% / 32.91%` | `13.10% / 60.75% / 0.24%` |
+| **Model V1** (`convnext_tiny.fb_in22k`) | `0.1859` | `0.3868` | `92.11% / 94.10% / 81.01%` | `80.95% / 79.79% / 81.46%` |
+| **Model V1** (`vit_base_patch16_clip_224.openai` + CutMix) | `0.2796` | `0.3565` | `90.38% / 92.13% / 80.59%` | `83.19% / 76.42% / 86.16%` |
+| **Model V2** (`CLIP ViT-B/16` + `ConvNeXt-Small` + CutMix) | **`0.1279`** | `0.3546` | **`95.64% / 96.07% / 93.25%`** | **`85.70%` / `76.84%` / `89.58%`** |
+| **V1 + V2 Ensemble** (+ CutMix + Mixup + Coupling) | `0.1569` | **`0.3247`** | `93.52% / 94.18% / 89.87%` | `85.44%` / **`78.32%`** / `88.56%` |
 
-### 1. Leakage-Free Open-Set Data Partitioning
-Because the raw training set (`train_data.csv`, `6,288` images) contains only seen classes (`0..2` superclasses, `0..86` subclasses), `create_open_set_splits` (`seed=42`) partitions subclasses within each superclass into disjoint sets (`76%` seen, `12%` calibration-only novel, `12%` validation-only novel):
-- **$\mathcal{D}_{\text{fit}}$ (`3,944` samples, `69` seen subclasses remapped to `0..68`)**: Used exclusively to train the backbone, adapters, classification heads, and PCA feature subspaces.
-- **$\mathcal{D}_{\text{cal}}$ (`1,225` base samples)**: `476` held-out seen-subclass images + `749` calibration-only unseen-subclass images (relabeled as `novel`). Used strictly to optimize open-set calibration parameters.
-- **$\mathcal{D}_{\text{val}}$ (`1,119` base samples)**: `522` held-out seen-subclass images + `597` validation-only unseen-subclass images (disjoint from $\mathcal{D}_{\text{cal}}$). Locked until final evaluation.
-- **Synthetic Novel Superclass OOD Views**: On $\mathcal{D}_{\text{cal}}$ and $\mathcal{D}_{\text{val}}$, `12%` of samples (`simulate_novel_super_prob=0.12`) undergo color inversion, solarization, Gaussian blur ($\sigma \in [2.0, 4.0]$), and $2\times 2$ patch jigsaw permutation, and are relabeled to `(super = novel, sub = novel)` to calibrate and evaluate novel superclass rejection.
-
-### 2. Model Architecture (`HierarchicalOpenSetModel`)
-1. **Pretrained Vision Backbone (`timm`)**: Extracts base embedding $\mathbf{z} \in \mathbb{R}^{D}$ ($D = 768$). Supports both `convnext_tiny.fb_in22k` and `vit_base_patch16_clip_224.openai`.
-2. **Hierarchical Residual Adapters (`ResidualAdapter`, $\alpha = 0.25$)**:
-   - **Coarse Adapter**: $\mathbf{h}_{\text{sup}} = (1 - \alpha)\mathbf{z} + \alpha \cdot \text{MLP}_{\text{sup}}(\mathbf{z})$ (bottleneck `128`, `GELU`, `LayerNorm`).
-   - **Fine Adapter** (conditioned on coarse representation): $\mathbf{h}_{\text{sub}} = (1 - \alpha)\mathbf{z} + \alpha \cdot \text{MLP}_{\text{sub}}([\mathbf{z}; \mathbf{h}_{\text{sup}}])$ (bottleneck `256`).
-3. **Dual Classification Heads**:
-   - **Superclass Head**: Linear projection $D \to K_{\text{sup}}$ (`3`) producing $\mathbf{l}_{\text{sup}}$.
-   - **Cosine Subclass Head**: L2-normalized cosine similarity $\mathbf{l}_{\text{sub}} = s \cdot \langle \hat{\mathbf{h}}_{\text{sub}}, \hat{\mathbf{W}}_{\text{sub}} \rangle$ with learnable logit scale $s \in [1.0, 50.0]$ (initialized to `16.0`).
-
-### 3. Stage 1 Training: Synchronized Mixup & Consistency Loss
-- **Augmentations**: Bicubic resize (`128×128` for ConvNeXt, `224×224` for ViT), `RandomHorizontalFlip`, `RandAugment(num_ops=2, magnitude=7)`, and ImageNet normalization.
-- **Synchronized Hierarchical Mixup (`alpha = 0.4`)**: Applies the exact same $\lambda \sim \text{Beta}(0.4, 0.4)$ to the image, superclass targets, and subclass targets to preserve coarse-to-fine probability marginalization. Disabled in the final 3 epochs so feature clusters sharpen for PCA fitting.
-- **Composite Loss**:
-  $$\mathcal{L} = \mathcal{L}_{\text{CE}}^{\text{soft}}(\mathbf{l}_{\text{sup}}, \tilde{\mathbf{y}}_{\text{sup}}) + 1.5\,\mathcal{L}_{\text{CE}}^{\text{soft}}(\mathbf{l}_{\text{sub}}, \tilde{\mathbf{y}}_{\text{sub}}) + 0.5\,\mathcal{L}_{\text{hier}}(\mathbf{l}_{\text{sup}}, \mathbf{l}_{\text{sub}}, \mathbf{M})$$
-  where $\mathcal{L}_{\text{hier}}$ minimizes KL divergence between $\text{softmax}(\mathbf{l}_{\text{sup}})$ and $\mathbf{M}\,\text{softmax}(\mathbf{l}_{\text{sub}})$ via the binary taxonomy mask $\mathbf{M}$.
-
-### 4. Stage 2 Calibration: Energy + ViM Virtual Novelty & Hierarchical Coupling
-In `VirtualNoveltyCalibrator`:
-1. **ViM PCA Subspace Residual**: Computes class-agnostic mean $\boldsymbol{\mu}_t$ and orthogonal complement projector $\mathbf{P}_t^\perp = \mathbf{I} - \mathbf{V}_{\text{principal}}\mathbf{V}_{\text{principal}}^\top$ from the top $60\%$ principal eigenvectors of $\mathcal{D}_{\text{fit}}$ features (`460` of `768` dims).
-2. **Virtual Novelty Logit**:
-   $$E_t(\mathbf{x}; T_t) = -T_t \log \sum_{k=1}^{K_t} \exp(l_{t,k} / T_t)$$
-   $$l_{\text{novel}}^{(t)} = \gamma_t \Vert (\mathbf{h}_t - \boldsymbol{\mu}_t)\mathbf{P}_t^\perp \Vert_2 + \beta_t E_t(\mathbf{x}; T_t) + b_t$$
-3. **Normalized Hierarchical Novelty Coupling**:
-   $$\tilde{p}_{\text{sub}}(k) = (1 - p_{\text{sup}}(\text{novel}))\,p_{\text{sub}}(k) \quad (k < K_{\text{sub}}), \qquad \tilde{p}_{\text{sub}}(\text{novel}) = p_{\text{sup}}(\text{novel}) + (1 - p_{\text{sup}}(\text{novel}))\,p_{\text{sub}}(\text{novel})$$
-   ensuring all $(K_{\text{sub}} + 1)$ probabilities sum strictly to `1`. The 8 scalar parameters $(\gamma_t, \beta_t, \log T_t, b_t)$ are calibrated on $\mathcal{D}_{\text{cal}}$ for `25` epochs with `Adam(lr=5e-2)`.
+- **Sub-class Cross-Entropy** drops from `4.44` to **`0.3247`** (**13.7× reduction**).
+- **Sub-class Unseen Accuracy** jumps from `0.24%` to **`89.58%`** (Model V2) / **`88.56%`** (Ensemble).
+- **Super-class Cross-Entropy** drops from `1.36` to **`0.1279`** (Model V2, **10.6× reduction**).
+- **Phase B Full 87-Subclass Retrain** (`0..86` + `87` novel): Both V1 and V2 achieve **`98.97%`** accuracy on the 5% stratified 87-subclass anchor split.
 
 ---
 
-## Ablation Results
+## 2. Leave-One-Superclass-Out Rotations (Real Held-Out Superclasses, 15 Epochs)
 
-| Variant | Super CE ($\downarrow$) | Sub CE ($\downarrow$) | Super Acc Overall | Super Acc Unseen | Sub Acc Overall | Sub Acc Seen | Sub Acc Unseen |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Ablation 1**: ConvNeXt-Tiny (`15 ep`, no adapters, no ViM, no coupling, no Mixup) | `0.22` | `0.34` | `93.48%` | `95.42%` | `90.53%` | `88.34%` | `92.07%` |
-| **Full Model V1**: ConvNeXt-Tiny (`20 ep`, Adapters + ViM + Coupling + Mixup) | `0.20` | `0.30` | `93.12%` | `90.84%` | `87.85%` | `86.18%` | `89.02%` |
-| **Full Model V1**: CLIP ViT-B/16 (`15 ep`, `224px`, Adapters + ViM + Coupling + Mixup) | **`0.17`** | **`0.27`** | **`93.21%`** | `80.15%` | **`90.53%`** | `79.05%` | **`98.63%`** |
+Evaluating true superclass novelty by completely excluding one superclass (`bird`, `dog`, or `reptile`) from $\mathcal{D}_{\text{fit}}$ and splitting its species disjointly across $\mathcal{D}_{\text{cal}}$ and $\mathcal{D}_{\text{val}}$:
 
----
-
-## Repository Structure
-
-```text
-├── train_and_benchmark.py       # End-to-end 3-stage training, ViM/Energy calibration, and evaluation
-├── generate_test_predictions.py # Batch inference script for competition test images
-├── requirements.txt             # Python dependencies
-├── PROJECT_CONTEXT.md           # Detailed technical context, learned scalars, and submission notes
-├── simple_cnn_demo.ipynb        # Original course starter CNN notebook
-├── train_data.csv               # Training metadata (6,288 rows: image, superclass, subclass, description)
-├── superclass_mapping.csv       # Mapping for superclasses (0..3)
-├── subclass_mapping.csv         # Mapping for subclasses (0..87)
-├── example_test_predictions.csv # Sample competition submission format (12,377 rows)
-└── submission_predictions.csv   # Generated predictions from ConvNeXt-Tiny checkpoint
-```
-
-*(Note: Raw image archives/folders `train_images/`, `test_images/`, `*.zip` and large model checkpoints `*.pt` are excluded via `.gitignore` due to GitHub file size limits.)*
+| Rotation | Model | Super CE ($\downarrow$) | Sub CE ($\downarrow$) | Super Acc (All / Seen / Unseen) | Sub Acc (All / Seen / Unseen) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`bird` held out** | V1 (`convnext_tiny`) | `0.0108` | `0.1507` | `99.79% / 99.56% / 100.00%` | `94.05% / 81.53% / 96.81%` |
+| **`dog` held out** | V1 (`convnext_tiny`) | `0.0046` | `0.1079` | `99.80% / 99.54% / 100.00%` | `96.19% / 87.08% / 97.99%` |
+| **`reptile` held out** | V1 (`convnext_tiny`) | `0.0132` | `0.1758` | `99.62% / 99.41% / 99.76%` | `91.36% / 82.59% / 92.78%` |
+| **Mean (V1 Rotations)** | **V1** | **`0.0095`** | **`0.1448`** | **`99.74% / 99.50% / 99.92%`** | **`93.87% / 83.73% / 95.86%`** |
+| **`bird` held out** | V2 (`Dual-Encoder`) | `0.0626` | `0.1757` | `98.10% / 99.78% / 96.67%` | `92.47% / 79.83% / 95.25%` |
+| **`dog` held out** | V2 (`Dual-Encoder`) | `0.0312` | `0.1148` | `98.88% / 99.89% / 98.08%` | `95.73% / 85.23% / 97.81%` |
+| **`reptile` held out** | V2 (`Dual-Encoder`) | `0.1002` | `0.1541` | `95.65% / 97.15% / 94.65%` | `94.46% / 75.43% / 97.56%` |
+| **Mean (V2 Rotations)** | **V2** | **`0.0647`** | **`0.1482`** | **`97.55% / 98.94% / 96.47%`** | **`94.22% / 80.16% / 96.87%`** |
 
 ---
 
-## Quickstart & Usage
+## 3. Table 1 Ablation Study (`convnext_tiny.fb_in22k`, `224×224`, 20 Epochs, $\mathcal{D}_{\text{val}} = 1,559$)
 
-### 1. Install Dependencies
+| Variant | Super CE ($\downarrow$) | Sub CE ($\downarrow$) | Super Acc (All / Seen / Unseen) | Sub Acc (All / Seen / Unseen) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`abl_1`**: No adapters, no Mixup/$\mathcal{L}_{\text{hier}}$/coupling, MSP | `0.2880` | `0.4336` | `89.29% / 92.66% / 70.46%` | `82.87% / 76.21% / 85.79%` |
+| **`abl_2`**: + Residual Adapters, no Mixup/$\mathcal{L}_{\text{hier}}$/coupling, MSP | `0.3581` | `0.4481` | `86.72% / 93.65% / 48.10%` | `83.26% / 81.26% / 84.13%` |
+| **`abl_3`**: + Adapters, + Energy+ViM, no Mixup/$\mathcal{L}_{\text{hier}}$/coupling | `0.3482` | `0.4551` | `92.56% / 91.98% / 95.78%` | `81.46% / 75.79% / 83.95%` |
+| **`abl_energy`**: + Mixup/$\mathcal{L}_{\text{hier}}$/Coupling, Energy-only | `0.2681` | `0.4051` | `87.68% / 98.94% / 24.89%` | `80.44% / 78.32% / 81.37%` |
+| **`abl_vim`**: + Mixup/$\mathcal{L}_{\text{hier}}$/Coupling, ViM-only | `0.1919` | `0.3914` | `92.50% / 94.25% / 82.70%` | `81.21% / 77.68% / 82.75%` |
+| **`abl_nocoupling`**: + Mixup+CutMix+$\mathcal{L}_{\text{hier}}$+Energy+ViM, **no coupling** | `0.1927` | `0.4872` | `92.24% / 93.34% / 86.08%` | `78.83% / 72.42% / 81.64%` |
+| **`outputs_v1`**: **Full Model V1** (Adapters + Mixup + $\mathcal{L}_{\text{hier}}$ + Energy+ViM + Coupling) | **`0.1859`** | **`0.3868`** | `92.11% / 94.10% / 81.01%` | **`80.95%` / `79.79%` / `81.46%`** |
+
+---
+
+## 4. Methodology (`final_submission_pipeline.py`)
+
+### Three-Phase Execution
+1. **Phase A (Leakage-Free Open-Set Benchmark & Calibration)**:
+   - Partitions subclasses within each superclass into `~75%` seen (`63` subclasses in `D_fit = 3,585`), `~12.5%` cal-only novel (`D_cal = 1,629`), and `~12.5%` val-only novel (`D_val = 1,559`) — or uses real leave-one-superclass-out rotations (`--superclass_rotations`).
+   - Trains **Model V1** (`HierarchicalOpenSetModelV1`) and/or **Model V2** (`DecoupledDualEncoderModelV2`) with `AdamW` (`10×` smaller LR on pretrained backbones), `RandAugment(2, 7)`, `RandomHorizontalFlip`, Synchronized Hierarchical Mixup + CutMix (disabled in the final 4 epochs), and Eq. (1) loss ($\mathcal{L}_{\text{CE}}^{\text{sup}} + 1.5\,\mathcal{L}_{\text{CE}}^{\text{sub}} + 0.5\,\mathcal{L}_{\text{hier}}$).
+   - Fits z-scored ViM PCA subspaces (`subspace_ratio=0.6`) on $\mathcal{D}_{\text{fit}}$ and optimizes Energy + ViM novelty parameters $(\gamma_t, \beta_t, \log T_t, b_t)$ on $\mathcal{D}_{\text{cal}}$ using Eq. (3) Normalized Hierarchical Novelty Coupling.
+2. **Phase B (Full 87-Subclass Retrain & Margin-Shift Alignment)**:
+   - Retrains across **all 87 original subclasses (`0..86`)** (`create_full_production_split`, `5%` stratified anchor) with zero index remapping, fits 87-class PCA subspaces, and aligns novelty biases via seen-margin transfer ($b_{87} = b_{63} + (m_{\text{dst}} - m_{\text{src}})$).
+3. **Phase C (TTA Inference & Verified Submission Export)**:
+   - Discovers all `11,180` test images in `./test_images/` (`0.jpg..11179.jpg`), runs horizontal-flip TTA, checks probability sums (`= 1.0`), NaN absence, and `0..3` / `0..87` ranges, and exports `submission_predictions.csv` + `submission_probabilities.csv`.
+
+---
+
+## 5. Quickstart Commands
+
+### Install Dependencies
 ```bash
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
@@ -103,53 +76,36 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 2. Prepare Data
-Place `train_data.csv` and the extracted `train_images/` directory inside `./data/` (or keep `train_data.csv` and `train_images/` in the project root — `load_raw_records` auto-detects both CSV and nested folder layouts).
-
-### 3. Train & Benchmark Models
-**Model 1 — ConvNeXt-Tiny (`128×128`, 20 epochs):**
+### Run Full V1 + V2 Ensemble Submission (4 GB VRAM-Safe)
 ```bash
-python train_and_benchmark.py \
-    --data_dir ./data \
-    --backbone convnext_tiny.fb_in22k \
-    --img_size 128 \
-    --epochs 20 \
-    --batch_size 64 \
-    --lr 3e-4 \
-    --save_checkpoint best_model.pt
+python final_submission_pipeline.py \
+  --data_dir ./data \
+  --model_type ensemble \
+  --backbone_sup vit_base_patch16_clip_224.openai \
+  --backbone_sub convnext_small.fb_in22k \
+  --img_size 224 \
+  --epochs 20 \
+  --batch_size 8 \
+  --accum_steps 8 \
+  --lr 1e-4 \
+  --tta \
+  --out_dir ./outputs_ensemble
 ```
 
-**Model 2 — OpenAI CLIP ViT-B/16 (`224×224`, 15 epochs with gradient accumulation for 4 GB VRAM):**
+### Run Single Models, Rotations & Ablations
 ```bash
-python train_and_benchmark.py \
-    --data_dir ./data \
-    --backbone vit_base_patch16_clip_224.openai \
-    --img_size 224 \
-    --epochs 15 \
-    --batch_size 32 \
-    --accum_steps 2 \
-    --lr 1e-4 \
-    --save_checkpoint vit_clip_model.pt
+# Model V1 only
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --backbone_sup convnext_tiny.fb_in22k --batch_size 32 --accum_steps 2 --tta --out_dir ./outputs_v1
+
+# Leave-one-superclass-out rotations (bird, dog, reptile)
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --backbone_sup convnext_tiny.fb_in22k --epochs 15 --batch_size 32 --accum_steps 2 --superclass_rotations --out_dir ./rotations_v1
+python final_submission_pipeline.py --data_dir ./data --model_type v2 --backbone_sup vit_base_patch16_clip_224.openai --backbone_sub convnext_small.fb_in22k --epochs 15 --batch_size 8 --accum_steps 8 --lr 1e-4 --superclass_rotations --out_dir ./rotations_v2
+
+# Table 1 ablations
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --disable_adapters --disable_mixup --disable_hier_loss --disable_coupling --ood_mode msp --eval_only --out_dir ./abl_1
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --disable_mixup --disable_hier_loss --disable_coupling --ood_mode msp --eval_only --out_dir ./abl_2
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --disable_mixup --disable_hier_loss --disable_coupling --ood_mode full --eval_only --out_dir ./abl_3
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --ood_mode energy --eval_only --out_dir ./abl_energy
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --ood_mode vim --eval_only --out_dir ./abl_vim
+python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --disable_coupling --eval_only --out_dir ./abl_nocoupling
 ```
-
-### 4. Run Ablation Studies
-```bash
-# Ablation 1: Backbone + linear/cosine heads only (no adapters, energy only, no coupling, no Mixup)
-python train_and_benchmark.py --data_dir ./data --no_adapters --no_vim --no_coupling --mixup_alpha 0.0 --epochs 15 --save_checkpoint ablation1.pt
-
-# Ablation 2: + Hierarchical Residual Adapters, energy only
-python train_and_benchmark.py --data_dir ./data --no_vim --no_coupling --mixup_alpha 0.0 --save_checkpoint ablation2.pt
-
-# Ablation 3: + Energy & ViM PCA Residual Calibration
-python train_and_benchmark.py --data_dir ./data --no_coupling --mixup_alpha 0.0 --save_checkpoint ablation3.pt
-```
-
-### 5. Generate Test Predictions
-```bash
-python generate_test_predictions.py \
-    --checkpoint best_model.pt \
-    --test_dir test_images \
-    --output_csv submission_predictions.csv
-```
-
-> **Submission Mapping Note**: Because `create_open_set_splits` holds out 18 of 87 subclasses during open-set benchmarking, the resulting checkpoint predicts remapped indices `0..68` plus `69` (`novel`), whereas `subclass_mapping.csv` defines `0..86` plus `87` (`novel`). See [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md#6-known-issues--important-caveats-for-next-steps) for details before uploading to an evaluation server.

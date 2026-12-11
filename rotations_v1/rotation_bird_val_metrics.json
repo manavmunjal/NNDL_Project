@@ -1,0 +1,10 @@
+{
+  "super_ce": 0.01084105484187603,
+  "sub_ce": 0.1506938338279724,
+  "super_acc_overall": 99.79497693490518,
+  "super_acc_seen": 99.55604883462819,
+  "super_acc_unseen": 100.0,
+  "sub_acc_overall": 94.05433111225013,
+  "sub_acc_seen": 81.5340909090909,
+  "sub_acc_unseen": 96.81050656660413
+}
