@@ -64,6 +64,17 @@ Evaluating true superclass novelty by completely excluding one superclass (`bird
 3. **Phase C (TTA Inference & Verified Submission Export)**:
    - Discovers all `11,180` test images in `./test_images/` (`0.jpg..11179.jpg`), runs horizontal-flip TTA, checks probability sums (`= 1.0`), NaN absence, and `0..3` / `0..87` ranges, and exports `submission_predictions.csv` + `submission_probabilities.csv`.
 
+### Deviations & Improvements Beyond the Original Proposal
+- **Model V2 Backbone Upgrade (`CLIP ViT-B/32` → `CLIP ViT-B/16`)**: Upgraded the V2 superclass encoder to `vit_base_patch16_clip_224.openai` (`224×224` patch-16) for stronger coarse boundary separation (`Super CE: 0.1279`, `Super Acc Unseen: 93.25%`).
+- **Unified ImageNet Normalization**: Applied ImageNet channel statistics (`mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`) uniformly across both ConvNeXt and fine-tuned (`0.1× LR`) CLIP ViT-B/16 backbones.
+- **Open-Set Subclass Split (`~75% / 12.5% / 12.5%` = `63 / 12 / 12`)**: Retained `63` seen subclasses in $\mathcal{D}_{\text{fit}}$ (vs. `~70%` in the proposal) with `12` disjoint novel subclasses each in $\mathcal{D}_{\text{cal}}$ and $\mathcal{D}_{\text{val}}$ to strengthen fine-grained decision boundaries.
+- **Phase B Full 87-Subclass Retrain & Seen-Margin Shift Alignment**: Added beyond the proposal so test predictions cover all `87` original subclasses (`0..86`) rather than only the `63` Phase A subclasses, transferring calibrated $(\gamma, \beta, T)$ and shifting bias via $b_{87} = b_{63} + (m_{87} - m_{63})$.
+- **Z-Scored ViM Residuals, Softplus Constraints ($\gamma, \beta \ge 0$), & TTA**: Normalized PCA residual norms by $\mathcal{D}_{\text{fit}}$ mean/std for clean 63→87 calibration transfer, constrained novelty weights via softplus, and added horizontal-flip TTA at test inference.
+- **Soft Calibrated MSP in `abl_1` / `abl_2` & Cosine Sub-Head**: Used a calibrated virtual novelty logit (`-beta * max_prob + b`) rather than a hard threshold so Cross-Entropy over $K+1$ classes remains well-defined, and kept the cosine-similarity sub-head across ablations for controlled comparison.
+- **Synthetic OOD Proxy vs. Real Novel Superclasses**: Standard $\mathcal{D}_{\text{val}}$ simulates novel superclasses using deterministic photometric/jigsaw OOD views (`18%`), whereas Leave-One-Superclass-Out rotations (`rotations_v1`, `rotations_v2`) evaluate true held-out animal superclasses.
+- **Optional Seen-Recall & Colab Enhancements (`run_colab_submission.ipynb`)**: `final_submission_pipeline.py` also supports `--cal_balance` / `--cal_seen_weight` (balances seen vs. novel weights in $\mathcal{D}_{\text{cal}}$), `--split_anchor_margin` (separates Phase B checkpointing and margin-shift anchors), `--v2_weight` (weighted V1+V2 ensemble), `--tta_4view` (4-view crop+flip TTA), and `--sub_novel_bias_offset` / `--sup_novel_bias_offset`.
+- *Note*: `train_and_benchmark.py` and `generate_test_predictions.py` are earlier prototype scripts superseded by `final_submission_pipeline.py`.
+
 ---
 
 ## 5. Quickstart Commands
