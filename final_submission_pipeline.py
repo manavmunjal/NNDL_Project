@@ -133,7 +133,12 @@ def _find_col(df, candidates):
 
 
 def _index_image_files(root_dirs):
-    """Builds case-insensitive lookup maps (basename & stem -> full path) across candidate folders."""
+    """
+    Builds case-insensitive lookup maps (basename & stem -> full path) across candidate folders.
+
+    Earlier roots win: train and test images share basenames (0.jpg, 1.jpg, ...), so a later,
+    broader root must never overwrite a hit from an earlier, more specific one.
+    """
     by_name, by_stem = {}, {}
     for d in root_dirs:
         if not os.path.isdir(d):
@@ -143,11 +148,11 @@ def _index_image_files(root_dirs):
                 ext = os.path.splitext(fn)[1].lower()
                 if ext in IMAGE_EXTS:
                     full = os.path.join(dirpath, fn)
-                    by_name[fn] = full
-                    by_name[fn.lower()] = full
+                    by_name.setdefault(fn, full)
+                    by_name.setdefault(fn.lower(), full)
                     stem = os.path.splitext(fn)[0]
-                    by_stem[stem] = full
-                    by_stem[stem.lower()] = full
+                    by_stem.setdefault(stem, full)
+                    by_stem.setdefault(stem.lower(), full)
     return by_name, by_stem
 
 
@@ -169,12 +174,16 @@ def load_train_records(data_dir):
         sup_col = _find_col(df, ["superclass_index", "superclass", "super_class", "super_label"])
         sub_col = _find_col(df, ["subclass_index", "subclass", "sub_class", "sub_label"])
 
-        by_name, by_stem = _index_image_files([
+        # Only fall back to the broad data_dir walk when no dedicated train folder exists,
+        # otherwise sibling test_images/ (same basenames) silently shadows the training set.
+        train_roots = [
             os.path.join(data_dir, "train_images"),
             os.path.join(data_dir, "train"),
             "train_images",
-            data_dir,
-        ])
+        ]
+        if not any(os.path.isdir(d) for d in train_roots):
+            train_roots.append(data_dir)
+        by_name, by_stem = _index_image_files(train_roots)
 
         records = []
         missing = []
