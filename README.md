@@ -121,3 +121,43 @@ python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_si
 python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --ood_mode vim --eval_only --out_dir ./abl_vim
 python final_submission_pipeline.py --data_dir ./data --model_type v1 --batch_size 32 --accum_steps 2 --disable_coupling --eval_only --out_dir ./abl_nocoupling
 ```
+
+---
+
+## 6. Open-Vocabulary Superclass Gate (`vocab_gate/`)
+
+Zero-shot superclass novelty detection with frozen **CLIP ViT-H/14 (DFN-5B)** scored against the full **ImageNet-1k** label set. No training.
+
+**Motivation.** The trained Energy + ViM novelty score reaches only **`86.68%`** unseen-superclass accuracy on the leaderboard, while *superclass overall accuracy* is the ranked metric. The 87 training subclass names in `subclass_mapping.csv` are verbatim ImageNet-1k class names, so each image can instead be matched against the whole `1,000`-name vocabulary: if its best-matching name is not a bird, dog, or reptile, it belongs to a novel superclass. This is a **semantic** novelty test rather than a geometric one.
+
+> **Amphibian caveat.** This competition labels **amphibians (ImageNet `25..32`) as `reptile`** — subclasses `29, 34, 50, 61, 63, 69, 72` are salamanders, frogs, newts, and an axolotl, all with `superclass_index=2`. Grouping them as `other` costs **~27%** of reptile accuracy (`99.79% -> 73.24%`).
+
+### Measured Results
+
+| Check | Result |
+| :--- | :--- |
+| Superclass accuracy on `6,288` training images | **`99.92%`** (bird `100.00%`, dog `100.00%`, reptile `99.79%`) |
+| False-novel rate on known animals | **`0.08%`** |
+| Novel-superclass rate on the `11,180` test images | **`28.30%`** vs `28.27%` implied by the official baseline |
+| Superclass labels changed vs. previous submission | `534` (`431` seen→novel, `98` novel→seen) |
+
+The `28.27%` target is *derived*, not supplied to the gate: solving the baseline's seen/unseen mixture `80.42 = (1-f)·99.14 + f·32.91` gives `f = 3,160/11,180`. The gate lands within **4 images** of this independently. The `431 / 98` corrections also align with the `~421` missed novels and `~103` false novels implied by the published `86.68% / 98.72%` split.
+
+### Usage
+
+```bash
+python vocab_gate/vocab_gate.py --split train   # validate the gate on labelled training images
+python vocab_gate/vocab_gate.py --split test    # score the 11,180 test images
+python vocab_gate/combine.py                    # gate superclass + ensemble subclass -> submission_gate_v1.csv
+```
+
+`vocab_gate.py` caches the `1000 × 80`-prompt text classifier to `textclf_*.pt` (first build `~15` min, reused afterwards). `reanalyze.py` re-scores cached logits without re-embedding; `featdump.py` caches ViT-H image embeddings.
+
+### Negative Results (measured, retained for analysis)
+
+| Experiment | Script | Outcome |
+| :--- | :--- | :--- |
+| ViT-H subclass probe | `subprobe.py` | Better **closed-set** (`98.11%` vs `96.65%` ConvNeXt-S) but **worse open-set** (`68.42% / 82.29%` seen/novel vs. the ensemble's `76.86% / 97.52%`). The trained subclass head is kept; the gate is used for superclass only. |
+| Frozen backbones | `frozen_test.py` | Loses on **6 of 7** metrics, most sharply on unseen-superclass accuracy (`74.26%` vs `91.56%`). Fine-tuning earns its keep. |
+| Novel-rate prior matching | `priormatch_val.py` | Improves CE (`Super CE 0.4242 -> 0.3621`) but **costs accuracy** (super overall `-2.63`, unseen `-24.05`). Rate matching optimizes cross-entropy, not accuracy. |
+| `--cal_balance --cal_seen_weight 1.25` | A/B on identical backbones | Seen sub-class `+9.89` but unseen `-15.86`. Weighted to the test mix (`21.25%` seen / `78.75%` novel): `80.16%` vs `90.55%` — a **~10 point net loss**. |
