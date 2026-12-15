@@ -63,6 +63,7 @@ Evaluating true superclass novelty by completely excluding one superclass (`bird
    - Retrains across **all 87 original subclasses (`0..86`)** (`create_full_production_split`, `5%` stratified anchor) with zero index remapping, fits 87-class PCA subspaces, and aligns novelty biases via seen-margin transfer ($b_{87} = b_{63} + (m_{\text{dst}} - m_{\text{src}})$).
 3. **Phase C (TTA Inference & Verified Submission Export)**:
    - Discovers all `11,180` test images in `./test_images/` (`0.jpg..11179.jpg`), runs horizontal-flip TTA, checks probability sums (`= 1.0`), NaN absence, and `0..3` / `0..87` ranges, and exports `submission_predictions.csv` + `submission_probabilities.csv`.
+   - The checked-in `submission_gate_v1.csv` contains hard-label predictions for the same `11,180` images, with columns `image`, `superclass_index`, and `subclass_index`.
 
 ### Deviations & Improvements Beyond the Original Proposal
 - **Model V2 Backbone Upgrade (`CLIP ViT-B/32` → `CLIP ViT-B/16`)**: Upgraded the V2 superclass encoder to `vit_base_patch16_clip_224.openai` (`224×224` patch-16) for stronger coarse boundary separation (`Super CE: 0.1279`, `Super Acc Unseen: 93.25%`).
