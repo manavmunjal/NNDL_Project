@@ -548,9 +548,9 @@ class ResidualAdapter(nn.Module):
 
 class HierarchicalOpenSetModelV1(nn.Module):
     """Model V1: Shared Backbone + Hierarchical Residual Adapters + Cosine Sub-head."""
-    def __init__(self, backbone_name, num_super, num_sub, alpha=0.25, use_adapters=True, grad_checkpointing=False):
+    def __init__(self, backbone_name, num_super, num_sub, alpha=0.25, use_adapters=True, grad_checkpointing=False, pretrained=True):
         super().__init__()
-        self.backbone = timm.create_model(backbone_name, pretrained=True, num_classes=0)
+        self.backbone = timm.create_model(backbone_name, pretrained=pretrained, num_classes=0)
         if grad_checkpointing and hasattr(self.backbone, "set_grad_checkpointing"):
             self.backbone.set_grad_checkpointing(True)
         feat_dim = self.backbone.num_features
@@ -604,11 +604,12 @@ class DecoupledDualEncoderModelV2(nn.Module):
         drop_rate=0.2,
         grad_checkpointing=False,
         freeze_sup_backbone=False,
+        pretrained=True,
     ):
         super().__init__()
         self.freeze_sup_backbone = freeze_sup_backbone
         self.backbone_sup = timm.create_model(
-            backbone_sup_name, pretrained=True, num_classes=0, drop_rate=drop_rate
+            backbone_sup_name, pretrained=pretrained, num_classes=0, drop_rate=drop_rate
         )
         if freeze_sup_backbone:
             for p in self.backbone_sup.parameters():
@@ -621,7 +622,7 @@ class DecoupledDualEncoderModelV2(nn.Module):
         self.head_sup = nn.Linear(self.feat_dim_sup, num_super)
 
         self.backbone_sub = timm.create_model(
-            backbone_sub_name, pretrained=True, num_classes=0, drop_rate=drop_rate
+            backbone_sub_name, pretrained=pretrained, num_classes=0, drop_rate=drop_rate
         )
         if grad_checkpointing and hasattr(self.backbone_sub, "set_grad_checkpointing"):
             self.backbone_sub.set_grad_checkpointing(True)
@@ -906,10 +907,11 @@ def build_model(
     use_adapters=True,
     grad_checkpointing=False,
     freeze_sup_backbone=False,
+    pretrained=True,
 ):
     if model_kind == "v1":
         return HierarchicalOpenSetModelV1(
-            backbone_sup, K_sup, K_sub, use_adapters=use_adapters, grad_checkpointing=grad_checkpointing
+            backbone_sup, K_sup, K_sub, use_adapters=use_adapters, grad_checkpointing=grad_checkpointing, pretrained=pretrained
         )
     elif model_kind == "v2":
         return DecoupledDualEncoderModelV2(
@@ -919,6 +921,7 @@ def build_model(
             K_sub,
             grad_checkpointing=grad_checkpointing,
             freeze_sup_backbone=freeze_sup_backbone,
+            pretrained=pretrained,
         )
     raise ValueError(f"Unknown model_kind: {model_kind}")
 
@@ -1616,6 +1619,7 @@ def main():
     parser.add_argument("--v2_weight_sup", type=float, default=None, help="Optional separate V2 ensemble weight for superclass probabilities")
     parser.add_argument("--v2_weight_sub", type=float, default=None, help="Optional separate V2 ensemble weight for subclass probabilities")
     parser.add_argument("--split_anchor_margin", action="store_true", help="Use separate Phase B anchor halves for checkpointing vs margin-shift alignment")
+    parser.add_argument("--infer_from_dir", type=str, default=None, help="Skip training and run Phase C test inference from saved prod_*_87sub.pt checkpoints in this folder")
     parser.add_argument("--eval_only", action="store_true", help="Run Phase A local open-set benchmark only (skip Phase B full retrain & test export)")
     args = parser.parse_args()
 
@@ -1637,9 +1641,74 @@ def main():
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
 
+    kinds = ["v1", "v2"] if args.model_type == "ensemble" else [args.model_type]
+
+    if args.infer_from_dir:
+        eval_bs = min(args.batch_size * 2, 64)
+        prod_pairs = []
+        for kind in kinds:
+            ckpt_path = os.path.join(args.infer_from_dir, f"prod_{kind}_87sub.pt")
+            if not os.path.exists(ckpt_path):
+                raise FileNotFoundError(f"Missing checkpoint: {ckpt_path}")
+            ckpt = torch.load(ckpt_path, map_location="cpu")
+            model_b = build_model(
+                kind,
+                args.backbone_sup,
+                args.backbone_sub,
+                OFFICIAL_NUM_SUPER_SEEN,
+                OFFICIAL_NUM_SUB_SEEN,
+                use_adapters=(not args.disable_adapters),
+                freeze_sup_backbone=args.freeze_sup_backbone,
+                pretrained=False,
+            )
+            model_b.load_state_dict(ckpt["model"])
+            cal_b = VirtualNoveltyCalibrator(
+                model_b.feat_dim_sup,
+                model_b.feat_dim_sub,
+                subspace_ratio_sup=args.subspace_ratio_sup,
+                subspace_ratio_sub=args.subspace_ratio_sub,
+                ood_mode=args.ood_mode,
+                use_coupling=(not args.disable_coupling),
+            )
+            cal_b.load_state_dict(ckpt["calibrator"])
+            with torch.no_grad():
+                cal_b.b_sup.add_(args.sup_novel_bias_offset)
+                cal_b.b_sub.add_(args.sub_novel_bias_offset)
+            print(
+                f"[InferOnly-{kind.upper()}] Loaded {ckpt_path} | "
+                f"b_sup={cal_b.b_sup.item():.3f} | b_sub={cal_b.b_sub.item():.3f}"
+            )
+            prod_pairs.append((model_b, cal_b))
+
+        test_items, template_df, template_img_col = load_test_items(args.data_dir, args.test_dir)
+        test_loader = DataLoader(
+            TestImageDataset(test_items, eval_tf),
+            batch_size=eval_bs,
+            shuffle=False,
+            drop_last=False,
+            num_workers=args.num_workers,
+        )
+        w2_sup = args.v2_weight if args.v2_weight_sup is None else args.v2_weight_sup
+        w2_sub = args.v2_weight if args.v2_weight_sub is None else args.v2_weight_sub
+        prod_weights_sup = [1.0 - w2_sup, w2_sup] if len(prod_pairs) > 1 else None
+        prod_weights_sub = [1.0 - w2_sub, w2_sub] if len(prod_pairs) > 1 else None
+        predict_and_export_submission(
+            prod_pairs,
+            test_loader,
+            expected_num_test=len(test_items),
+            template_df=template_df,
+            template_img_col=template_img_col,
+            out_dir=args.out_dir,
+            use_tta=args.tta,
+            tta_4view=args.tta_4view,
+            model_weights_sup=prod_weights_sup,
+            model_weights_sub=prod_weights_sub,
+            device=device,
+        )
+        return
+
     records = load_train_records(args.data_dir)
     ood_paths = load_external_ood_paths(args.ood_dir)
-    kinds = ["v1", "v2"] if args.model_type == "ensemble" else [args.model_type]
 
     if args.superclass_rotations:
         rot_summary = {"per_rotation": {}, "mean": {}}
