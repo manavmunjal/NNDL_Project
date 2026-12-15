@@ -595,12 +595,26 @@ class HierarchicalOpenSetModelV1(nn.Module):
 
 class DecoupledDualEncoderModelV2(nn.Module):
     """Model V2: Independent Coarse Super-class Encoder & Fine-Grained Sub-class Encoder."""
-    def __init__(self, backbone_sup_name, backbone_sub_name, num_super, num_sub, drop_rate=0.2, grad_checkpointing=False):
+    def __init__(
+        self,
+        backbone_sup_name,
+        backbone_sub_name,
+        num_super,
+        num_sub,
+        drop_rate=0.2,
+        grad_checkpointing=False,
+        freeze_sup_backbone=False,
+    ):
         super().__init__()
+        self.freeze_sup_backbone = freeze_sup_backbone
         self.backbone_sup = timm.create_model(
             backbone_sup_name, pretrained=True, num_classes=0, drop_rate=drop_rate
         )
-        if grad_checkpointing and hasattr(self.backbone_sup, "set_grad_checkpointing"):
+        if freeze_sup_backbone:
+            for p in self.backbone_sup.parameters():
+                p.requires_grad = False
+            self.backbone_sup.eval()
+        elif grad_checkpointing and hasattr(self.backbone_sup, "set_grad_checkpointing"):
             self.backbone_sup.set_grad_checkpointing(True)
         self.feat_dim_sup = self.backbone_sup.num_features
         self.norm_sup = nn.LayerNorm(self.feat_dim_sup)
@@ -621,8 +635,19 @@ class DecoupledDualEncoderModelV2(nn.Module):
         nn.init.xavier_uniform_(self.sub_weight)
         self.logit_scale = nn.Parameter(torch.tensor(16.0))
 
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze_sup_backbone:
+            self.backbone_sup.eval()
+        return self
+
     def forward(self, x):
-        h_sup = self.norm_sup(self.backbone_sup(x))
+        if self.freeze_sup_backbone:
+            with torch.no_grad():
+                z_sup = self.backbone_sup(x)
+        else:
+            z_sup = self.backbone_sup(x)
+        h_sup = self.norm_sup(z_sup)
         l_sup = self.head_sup(h_sup)
 
         z_sub = self.backbone_sub(x)
@@ -633,12 +658,15 @@ class DecoupledDualEncoderModelV2(nn.Module):
         return l_sup, l_sub, h_sup, h_sub
 
     def param_groups(self, lr):
-        return [
-            {"params": self.backbone_sup.parameters(), "lr": lr * 0.1},
+        groups = []
+        if not self.freeze_sup_backbone:
+            groups.append({"params": self.backbone_sup.parameters(), "lr": lr * 0.1})
+        groups.extend([
             {"params": self.backbone_sub.parameters(), "lr": lr * 0.1},
             {"params": list(self.norm_sup.parameters()) + list(self.head_sup.parameters()), "lr": lr},
             {"params": list(self.neck_sub.parameters()) + [self.sub_weight, self.logit_scale], "lr": lr},
-        ]
+        ])
+        return groups
 
 
 # =====================================================================
@@ -705,10 +733,21 @@ class VirtualNoveltyCalibrator(nn.Module):
       l_novel^{(t)} = gamma_t * z_score(||P_t^perp (h_t - mu_t)||_2) + beta_t * E_t(x; T_t) + b_t
       p_t = Softmax([l_t / T_t || l_novel^{(t)}])
     """
-    def __init__(self, feat_dim_sup, feat_dim_sub, subspace_ratio=0.6, ood_mode="full", use_coupling=True):
+    def __init__(
+        self,
+        feat_dim_sup,
+        feat_dim_sub,
+        subspace_ratio=0.6,
+        subspace_ratio_sup=None,
+        subspace_ratio_sub=None,
+        ood_mode="full",
+        use_coupling=True,
+    ):
         super().__init__()
-        self.subspace_dim_sup = max(1, int(feat_dim_sup * subspace_ratio))
-        self.subspace_dim_sub = max(1, int(feat_dim_sub * subspace_ratio))
+        r_sup = subspace_ratio if subspace_ratio_sup is None else subspace_ratio_sup
+        r_sub = subspace_ratio if subspace_ratio_sub is None else subspace_ratio_sub
+        self.subspace_dim_sup = max(1, int(feat_dim_sup * r_sup))
+        self.subspace_dim_sub = max(1, int(feat_dim_sub * r_sub))
         self.ood_mode = ood_mode
         self.use_coupling = use_coupling
 
@@ -858,14 +897,28 @@ class VirtualNoveltyCalibrator(nn.Module):
 # =====================================================================
 # 6. TRAINING, CALIBRATION, EVALUATION & INFERENCE HELPERS
 # =====================================================================
-def build_model(model_kind, backbone_sup, backbone_sub, K_sup, K_sub, use_adapters=True, grad_checkpointing=False):
+def build_model(
+    model_kind,
+    backbone_sup,
+    backbone_sub,
+    K_sup,
+    K_sub,
+    use_adapters=True,
+    grad_checkpointing=False,
+    freeze_sup_backbone=False,
+):
     if model_kind == "v1":
         return HierarchicalOpenSetModelV1(
             backbone_sup, K_sup, K_sub, use_adapters=use_adapters, grad_checkpointing=grad_checkpointing
         )
     elif model_kind == "v2":
         return DecoupledDualEncoderModelV2(
-            backbone_sup, backbone_sub, K_sup, K_sub, grad_checkpointing=grad_checkpointing
+            backbone_sup,
+            backbone_sub,
+            K_sup,
+            K_sub,
+            grad_checkpointing=grad_checkpointing,
+            freeze_sup_backbone=freeze_sup_backbone,
         )
     raise ValueError(f"Unknown model_kind: {model_kind}")
 
@@ -1010,9 +1063,17 @@ def fit_calibrator(
     use_coupling=True,
     cal_balance=False,
     cal_seen_weight=1.0,
+    cal_seen_weight_sup=1.0,
+    subspace_ratio_sup=0.6,
+    subspace_ratio_sub=0.6,
 ):
     calibrator = VirtualNoveltyCalibrator(
-        model.feat_dim_sup, model.feat_dim_sub, ood_mode=ood_mode, use_coupling=use_coupling
+        model.feat_dim_sup,
+        model.feat_dim_sub,
+        subspace_ratio_sup=subspace_ratio_sup,
+        subspace_ratio_sub=subspace_ratio_sub,
+        ood_mode=ood_mode,
+        use_coupling=use_coupling,
     ).to(device)
 
     _, _, H_sup_fit, H_sub_fit, _, _, _, _ = extract_features(model, fit_eval_loader, device)
@@ -1025,7 +1086,7 @@ def fit_calibrator(
     l_sup_c, l_sub_c = l_sup_c.to(device), l_sub_c.to(device)
     h_sup_c, h_sub_c = h_sup_c.to(device), h_sub_c.to(device)
     y_sup_c, y_sub_c = y_sup_c.to(device), y_sub_c.to(device)
-    w_sup = _cal_sample_weights(seen_sup_c.to(device), cal_balance, cal_seen_weight)
+    w_sup = _cal_sample_weights(seen_sup_c.to(device), cal_balance, cal_seen_weight_sup)
     w_sub = _cal_sample_weights(seen_sub_c.to(device), cal_balance, cal_seen_weight)
 
     cal_opt = torch.optim.Adam(calibrator.parameters(), lr=5e-2)
@@ -1044,15 +1105,146 @@ def fit_calibrator(
     return calibrator
 
 
+def calibrate_sup_via_rotations(
+    model_v2,
+    calibrator,
+    records,
+    eval_tf,
+    img_size,
+    batch_size,
+    num_workers,
+    seed,
+    device,
+    ood_mode="full",
+    subspace_ratio_sup=0.25,
+    cal_seen_weight_sup=1.0,
+):
+    """
+    Calibrates the superclass branch of `calibrator` on REAL held-out animal superclasses
+    across all 3 Leave-One-Superclass-Out rotations using cached backbone_sup features,
+    avoiding synthetic jigsaw OOD distortion while leaving the subclass branch untouched.
+    """
+    model_v2.eval()
+    use_amp = (device.type == "cuda")
+    all_entries = [
+        {
+            "path": r["path"],
+            "super_label": r["raw_super"],
+            "sub_label": r["raw_sub"],
+            "is_seen_super": True,
+            "is_seen_sub": True,
+            "is_synthetic_ood": False,
+        }
+        for r in records
+    ]
+    all_loader = DataLoader(
+        HierarchicalDataset(all_entries, eval_tf, img_size),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+    )
+    feats = []
+    with torch.no_grad():
+        for x, _, _, _, _ in all_loader:
+            with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+                z = model_v2.backbone_sup(x.to(device))
+            feats.append(z.float().cpu())
+    Z_all = torch.cat(feats, dim=0)
+    path_to_idx = {r["path"]: i for i, r in enumerate(records)}
+    feat_dim = Z_all.size(1)
+
+    gammas, betas, log_ts, bs, ms = [], [], [], [], []
+    for s_idx in [0, 1, 2]:
+        fit_s, cal_s, val_s, _, K_sup_r, _ = create_open_set_splits(
+            records, ood_paths=None, seed=seed, holdout_superclass=s_idx
+        )
+        fit_idx = [path_to_idx[x["path"]] for x in fit_s]
+        cal_idx = [path_to_idx[x["path"]] for x in cal_s]
+        val_idx = [path_to_idx[x["path"]] for x in val_s]
+
+        Z_fit = Z_all[fit_idx].to(device)
+        y_fit = torch.tensor([x["super_label"] for x in fit_s], dtype=torch.long, device=device)
+        Z_cal = Z_all[cal_idx].to(device)
+        y_cal = torch.tensor([x["super_label"] for x in cal_s], dtype=torch.long, device=device)
+        seen_cal = torch.tensor([x["is_seen_super"] for x in cal_s], dtype=torch.bool, device=device)
+        Z_val = Z_all[val_idx].to(device)
+        seen_val = torch.tensor([x["is_seen_super"] for x in val_s], dtype=torch.bool, device=device)
+
+        norm_r = nn.LayerNorm(feat_dim).to(device)
+        head_r = nn.Linear(feat_dim, K_sup_r).to(device)
+        opt_r = torch.optim.AdamW(list(norm_r.parameters()) + list(head_r.parameters()), lr=1e-2, weight_decay=1e-2)
+        for _ in range(40):
+            perm = torch.randperm(Z_fit.size(0), device=device)
+            for start in range(0, Z_fit.size(0), 256):
+                b = perm[start : start + 256]
+                logits = head_r(norm_r(Z_fit[b]))
+                y_oh = F.one_hot(y_fit[b], num_classes=K_sup_r).float()
+                loss = soft_cross_entropy(logits, y_oh, label_smoothing=0.05)
+                opt_r.zero_grad()
+                loss.backward()
+                opt_r.step()
+
+        norm_r.eval()
+        head_r.eval()
+        with torch.no_grad():
+            H_fit = norm_r(Z_fit)
+            H_cal = norm_r(Z_cal)
+            L_cal = head_r(H_cal)
+            H_val = norm_r(Z_val)
+            L_val = head_r(H_val)
+
+        cal_r = VirtualNoveltyCalibrator(
+            feat_dim,
+            feat_dim,
+            subspace_ratio_sup=subspace_ratio_sup,
+            subspace_ratio_sub=subspace_ratio_sup,
+            ood_mode=ood_mode,
+            use_coupling=False,
+        ).to(device)
+        cal_r.fit_pca_subspace(H_fit, H_fit)
+        w_sup_r = _cal_sample_weights(seen_cal, cal_balance=True, cal_seen_weight=cal_seen_weight_sup)
+        opt_c = torch.optim.Adam([cal_r.raw_gamma_sup, cal_r.raw_beta_sup, cal_r.log_T_sup, cal_r.b_sup], lr=5e-2)
+        cal_r.train()
+        for _ in range(300):
+            aug_l, _, _ = cal_r._branch_scores(L_cal, H_cal, "sup")
+            p_sup = F.softmax(aug_l, dim=-1)
+            loss_c = (w_sup_r * F.nll_loss(torch.log(p_sup.clamp(min=1e-8)), y_cal, reduction="none")).mean()
+            opt_c.zero_grad()
+            loss_c.backward()
+            opt_c.step()
+
+        cal_r.eval()
+        with torch.no_grad():
+            _, sl_val, ood_val = cal_r._branch_scores(L_val[seen_val], H_val[seen_val], "sup")
+            m_rot = (sl_val.max(dim=-1, keepdim=True).values - ood_val).mean().item()
+            gammas.append(cal_r.raw_gamma_sup.item())
+            betas.append(cal_r.raw_beta_sup.item())
+            log_ts.append(cal_r.log_T_sup.item())
+            bs.append(cal_r.b_sup.item())
+            ms.append(m_rot)
+
+    with torch.no_grad():
+        calibrator.raw_gamma_sup.fill_(float(np.mean(gammas)))
+        calibrator.raw_beta_sup.fill_(float(np.mean(betas)))
+        calibrator.log_T_sup.fill_(float(np.mean(log_ts)))
+        mean_b_rot = float(np.mean(bs))
+        mean_m_rot = float(np.mean(ms))
+
+    return mean_b_rot, mean_m_rot
+
+
 @torch.no_grad()
-def evaluate_open_set(models_and_cals, loader, device, model_weights=None):
+def evaluate_open_set(models_and_cals, loader, device, model_weights=None, model_weights_sup=None, model_weights_sub=None):
     """Evaluates single model or ensemble sequentially on GPU to stay VRAM-safe."""
     use_amp = (device.type == "cuda")
-    if model_weights is None:
-        weights = [1.0 / len(models_and_cals)] * len(models_and_cals)
-    else:
-        w_sum = float(sum(model_weights))
-        weights = [float(w) / w_sum for w in model_weights]
+    def _norm_weights(w_in):
+        if w_in is None:
+            return [1.0 / len(models_and_cals)] * len(models_and_cals)
+        w_sum = float(sum(w_in))
+        return [float(w) / w_sum for w in w_in]
+
+    weights_sup = _norm_weights(model_weights_sup if model_weights_sup is not None else model_weights)
+    weights_sub = _norm_weights(model_weights_sub if model_weights_sub is not None else model_weights)
 
     all_y_sup, all_y_sub, all_seen_sup, all_seen_sub = [], [], [], []
     for _, y_sup, y_sub, seen_sup, seen_sub in loader:
@@ -1067,7 +1259,7 @@ def evaluate_open_set(models_and_cals, loader, device, model_weights=None):
     seen_sub_all = torch.cat(all_seen_sub)
 
     p_sup_sum, p_sub_sum = 0.0, 0.0
-    for (m, c), w in zip(models_and_cals, weights):
+    for (m, c), ws, wb in zip(models_and_cals, weights_sup, weights_sub):
         m.to(device).eval()
         c.to(device).eval()
         m_ps, m_pb = [], []
@@ -1077,8 +1269,8 @@ def evaluate_open_set(models_and_cals, loader, device, model_weights=None):
             ps, pb = c.coupled_probabilities(l_sup, l_sub, h_sup, h_sub)
             m_ps.append(ps.cpu())
             m_pb.append(pb.cpu())
-        p_sup_sum = p_sup_sum + w * torch.cat(m_ps)
-        p_sub_sum = p_sub_sum + w * torch.cat(m_pb)
+        p_sup_sum = p_sup_sum + ws * torch.cat(m_ps)
+        p_sub_sum = p_sub_sum + wb * torch.cat(m_pb)
         m.cpu()
         c.cpu()
         if device.type == "cuda":
@@ -1168,14 +1360,19 @@ def predict_and_export_submission(
     use_tta=True,
     tta_4view=False,
     model_weights=None,
+    model_weights_sup=None,
+    model_weights_sub=None,
     device=torch.device("cuda"),
 ):
     use_amp = (device.type == "cuda")
-    if model_weights is None:
-        weights = [1.0 / len(prod_models_and_cals)] * len(prod_models_and_cals)
-    else:
-        w_sum = float(sum(model_weights))
-        weights = [float(w) / w_sum for w in model_weights]
+    def _norm_weights(w_in):
+        if w_in is None:
+            return [1.0 / len(prod_models_and_cals)] * len(prod_models_and_cals)
+        w_sum = float(sum(w_in))
+        return [float(w) / w_sum for w in w_in]
+
+    weights_sup = _norm_weights(model_weights_sup if model_weights_sup is not None else model_weights)
+    weights_sub = _norm_weights(model_weights_sub if model_weights_sub is not None else model_weights)
 
     fnames = []
     for _, batch_fnames in test_loader:
@@ -1184,7 +1381,7 @@ def predict_and_export_submission(
     P_sup_sum = np.zeros((len(fnames), OFFICIAL_NUM_SUPER_SEEN + 1), dtype=np.float64)
     P_sub_sum = np.zeros((len(fnames), OFFICIAL_NUM_SUB_SEEN + 1), dtype=np.float64)
 
-    for idx_m, ((m, c), w) in enumerate(zip(prod_models_and_cals, weights)):
+    for idx_m, ((m, c), ws, wb) in enumerate(zip(prod_models_and_cals, weights_sup, weights_sub)):
         m.to(device).eval()
         c.to(device).eval()
         m_sup_list, m_sub_list = [], []
@@ -1203,8 +1400,8 @@ def predict_and_export_submission(
             m_sup_list.append((p_sup_acc / len(views)).cpu().numpy())
             m_sub_list.append((p_sub_acc / len(views)).cpu().numpy())
 
-        P_sup_sum += w * np.concatenate(m_sup_list, axis=0)
-        P_sub_sum += w * np.concatenate(m_sub_list, axis=0)
+        P_sup_sum += ws * np.concatenate(m_sup_list, axis=0)
+        P_sub_sum += wb * np.concatenate(m_sub_list, axis=0)
         m.cpu()
         c.cpu()
         if device.type == "cuda":
@@ -1293,8 +1490,14 @@ def run_phase_a_split(records, ood_paths, kinds, args, train_tf, eval_tf, device
     per_kind_metrics = {}
     for kind in kinds:
         model_a = build_model(
-            kind, args.backbone_sup, args.backbone_sub, K_sup_a, K_sub_a,
-            use_adapters=(not args.disable_adapters), grad_checkpointing=args.grad_checkpointing
+            kind,
+            args.backbone_sup,
+            args.backbone_sub,
+            K_sup_a,
+            K_sub_a,
+            use_adapters=(not args.disable_adapters),
+            grad_checkpointing=args.grad_checkpointing,
+            freeze_sup_backbone=args.freeze_sup_backbone,
         ).to(device)
         train_stage1(
             model_a, kind, fit_loader, tax_mask_a, K_sup_a, K_sub_a,
@@ -1306,8 +1509,34 @@ def run_phase_a_split(records, ood_paths, kinds, args, train_tf, eval_tf, device
         cal_a = fit_calibrator(
             model_a, fit_eval_loader, cal_loader, device,
             ood_mode=args.ood_mode, use_coupling=(not args.disable_coupling),
-            cal_balance=args.cal_balance, cal_seen_weight=args.cal_seen_weight,
+            cal_balance=args.cal_balance,
+            cal_seen_weight=args.cal_seen_weight,
+            cal_seen_weight_sup=args.cal_seen_weight_sup,
+            subspace_ratio_sup=args.subspace_ratio_sup,
+            subspace_ratio_sub=args.subspace_ratio_sub,
         )
+        if args.sup_rotation_cal and holdout_superclass is None and kind == "v2":
+            mean_b_rot, mean_m_rot = calibrate_sup_via_rotations(
+                model_a,
+                cal_a,
+                records,
+                eval_tf,
+                args.img_size,
+                eval_bs,
+                args.num_workers,
+                args.seed,
+                device,
+                ood_mode=args.ood_mode,
+                subspace_ratio_sup=args.subspace_ratio_sup,
+                cal_seen_weight_sup=args.cal_seen_weight_sup,
+            )
+            m_phase_a_sup, _ = cal_a.compute_mean_seen_margins(model_a, val_loader, device)
+            with torch.no_grad():
+                cal_a.b_sup.copy_(torch.tensor(mean_b_rot + (m_phase_a_sup - mean_m_rot), device=device))
+            print(
+                f"[PhaseA-V2] Real-Rotation Superclass Calibration -> "
+                f"b_rot={mean_b_rot:.3f}, m_rot={mean_m_rot:.3f}, m_A={m_phase_a_sup:.3f} -> b_sup={cal_a.b_sup.item():.3f}"
+            )
         with torch.no_grad():
             cal_a.b_sup.add_(args.sup_novel_bias_offset)
             cal_a.b_sub.add_(args.sub_novel_bias_offset)
@@ -1324,8 +1553,15 @@ def run_phase_a_split(records, ood_paths, kinds, args, train_tf, eval_tf, device
         phase_a_pairs[kind] = (model_a, cal_a)
 
     if len(kinds) > 1:
-        ens_weights = [1.0 - args.v2_weight, args.v2_weight]
-        ens_metrics = evaluate_open_set([phase_a_pairs[k] for k in kinds], val_loader, device, model_weights=ens_weights)
+        w2_sup = args.v2_weight if args.v2_weight_sup is None else args.v2_weight_sup
+        w2_sub = args.v2_weight if args.v2_weight_sub is None else args.v2_weight_sub
+        ens_metrics = evaluate_open_set(
+            [phase_a_pairs[k] for k in kinds],
+            val_loader,
+            device,
+            model_weights_sup=[1.0 - w2_sup, w2_sup],
+            model_weights_sub=[1.0 - w2_sub, w2_sub],
+        )
         print_benchmark_table(ens_metrics, title=f"Phase A Locked D_val Benchmark (V1 + V2 ENSEMBLE){rot_tag}")
         final_val_metrics = ens_metrics
     else:
@@ -1368,10 +1604,17 @@ def main():
     parser.add_argument("--tta", action="store_true", help="Enable horizontal-flip Test-Time Augmentation at inference")
     parser.add_argument("--tta_4view", action="store_true", help="Extend --tta to 4 views (orig, flip, 90%% center crop, flipped crop)")
     parser.add_argument("--cal_balance", action="store_true", help="Balance seen vs novel loss weights in Stage 2 D_cal calibration")
-    parser.add_argument("--cal_seen_weight", type=float, default=1.0, help="Additional weight multiplier on seen samples during Stage 2 calibration")
+    parser.add_argument("--cal_seen_weight", type=float, default=1.0, help="Additional weight multiplier on seen SUBCLASS samples during Stage 2 calibration")
+    parser.add_argument("--cal_seen_weight_sup", type=float, default=1.0, help="Additional weight multiplier on seen SUPERCLASS samples during Stage 2 calibration")
+    parser.add_argument("--subspace_ratio_sup", type=float, default=0.6, help="PCA subspace fraction for superclass ViM residual")
+    parser.add_argument("--subspace_ratio_sub", type=float, default=0.6, help="PCA subspace fraction for subclass ViM residual")
+    parser.add_argument("--freeze_sup_backbone", action="store_true", help="Freeze Model V2 superclass backbone to preserve open-set OOD separation")
+    parser.add_argument("--sup_rotation_cal", action="store_true", help="Calibrate Model V2 superclass novelty on real Leave-One-Superclass-Out rotations")
     parser.add_argument("--sup_novel_bias_offset", type=float, default=0.0, help="Manual bias offset added to calibrated superclass novel logit")
     parser.add_argument("--sub_novel_bias_offset", type=float, default=0.0, help="Manual bias offset added to calibrated subclass novel logit (negative boosts seen recall)")
-    parser.add_argument("--v2_weight", type=float, default=0.5, help="Ensemble weight for Model V2 (Model V1 gets 1 - v2_weight)")
+    parser.add_argument("--v2_weight", type=float, default=0.5, help="Default ensemble weight for Model V2 (Model V1 gets 1 - v2_weight)")
+    parser.add_argument("--v2_weight_sup", type=float, default=None, help="Optional separate V2 ensemble weight for superclass probabilities")
+    parser.add_argument("--v2_weight_sub", type=float, default=None, help="Optional separate V2 ensemble weight for subclass probabilities")
     parser.add_argument("--split_anchor_margin", action="store_true", help="Use separate Phase B anchor halves for checkpointing vs margin-shift alignment")
     parser.add_argument("--eval_only", action="store_true", help="Run Phase A local open-set benchmark only (skip Phase B full retrain & test export)")
     args = parser.parse_args()
@@ -1474,8 +1717,14 @@ def main():
     prod_pairs = []
     for kind in kinds:
         model_b = build_model(
-            kind, args.backbone_sup, args.backbone_sub, K_sup_b, K_sub_b,
-            use_adapters=(not args.disable_adapters), grad_checkpointing=args.grad_checkpointing
+            kind,
+            args.backbone_sup,
+            args.backbone_sub,
+            K_sup_b,
+            K_sub_b,
+            use_adapters=(not args.disable_adapters),
+            grad_checkpointing=args.grad_checkpointing,
+            freeze_sup_backbone=args.freeze_sup_backbone,
         ).to(device)
         train_stage1(
             model_b, kind, full_train_loader, tax_mask_b, K_sup_b, K_sub_b,
@@ -1487,8 +1736,12 @@ def main():
 
         # Build 87-class calibrator, fit PCA on all 87 subclasses, and align biases via seen-margin shift
         cal_b = VirtualNoveltyCalibrator(
-            model_b.feat_dim_sup, model_b.feat_dim_sub,
-            ood_mode=args.ood_mode, use_coupling=(not args.disable_coupling),
+            model_b.feat_dim_sup,
+            model_b.feat_dim_sub,
+            subspace_ratio_sup=args.subspace_ratio_sup,
+            subspace_ratio_sub=args.subspace_ratio_sub,
+            ood_mode=args.ood_mode,
+            use_coupling=(not args.disable_coupling),
         ).to(device)
         _, _, H_sup_full, H_sub_full, _, _, _, _ = extract_features(model_b, full_eval_loader, device)
         cal_b.fit_pca_subspace(H_sup_full.to(device), H_sub_full.to(device))
@@ -1531,7 +1784,10 @@ def main():
         drop_last=False,
         num_workers=args.num_workers,
     )
-    prod_weights = [1.0 - args.v2_weight, args.v2_weight] if len(prod_pairs) > 1 else None
+    w2_sup = args.v2_weight if args.v2_weight_sup is None else args.v2_weight_sup
+    w2_sub = args.v2_weight if args.v2_weight_sub is None else args.v2_weight_sub
+    prod_weights_sup = [1.0 - w2_sup, w2_sup] if len(prod_pairs) > 1 else None
+    prod_weights_sub = [1.0 - w2_sub, w2_sub] if len(prod_pairs) > 1 else None
     predict_and_export_submission(
         prod_pairs,
         test_loader,
@@ -1541,7 +1797,8 @@ def main():
         out_dir=args.out_dir,
         use_tta=args.tta,
         tta_4view=args.tta_4view,
-        model_weights=prod_weights,
+        model_weights_sup=prod_weights_sup,
+        model_weights_sub=prod_weights_sub,
         device=device,
     )
 
